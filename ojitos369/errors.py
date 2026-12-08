@@ -341,8 +341,10 @@ class CatchErrors:
         extra_raw = extra
         extra = f'Extra: {extra}\n' if extra else ''
         error = f'ERROR INFO\nTipo: {et}\nCommon Path: {com_path}\n{tb}\nError ({error_class}): {e}\n{extra}Fecha: {now}'
-        if send_email:
+        if not isinstance(e, MYE):
+            # Todo error inesperado (500) va al hub aunque el proyecto no mande correo.
             reportar(self.name_project, error, e, extra_raw)
+        if send_email:
             if not self.email_available:
                 return 'No hay configuración de email'
             email = ErrorEmail(error, self.email_settings, self.name_project)
