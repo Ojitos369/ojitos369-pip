@@ -1,9 +1,161 @@
+import base64
+import datetime
+import hashlib
+import hmac
+import json
 import os
+import re
+import threading
+import time
+import urllib.request
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import smtplib
 
 from .utils import print_line_center
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    _TIENE_CRYPTO = True
+except ImportError:
+    AESGCM = None
+    _TIENE_CRYPTO = False
+
+_METODOS_HTTP = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')
+
+
+def _b64url_encode(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+
+def _b64url_decode(texto):
+    pad = '=' * (-len(texto) % 4)
+    return base64.urlsafe_b64decode(texto + pad)
+
+
+def _json_compacto(obj):
+    return json.dumps(obj, separators=(',', ':'), ensure_ascii=False)
+
+
+def _extraer_ruta_metodo(extra):
+    if not extra:
+        return '', ''
+    texto = str(extra)
+    ruta = ''
+    metodo = ''
+
+    m = re.search(r'\b(' + '|'.join(_METODOS_HTTP) + r')\s+(/[^\s,;\]\)]*)', texto, re.IGNORECASE)
+    if m:
+        metodo = m.group(1).upper()
+        ruta = m.group(2)
+        return ruta, metodo
+
+    m_met = re.search(r'(?:metodo|method)\s*[:=]\s*["\']?([A-Za-z]+)', texto, re.IGNORECASE)
+    if m_met and m_met.group(1).upper() in _METODOS_HTTP:
+        metodo = m_met.group(1).upper()
+
+    m_rut = re.search(r'(?:ruta|path|url)\s*[:=]\s*["\']?(/[^\s,"\';\]\)]*)', texto, re.IGNORECASE)
+    if m_rut:
+        ruta = m_rut.group(1)
+
+    return ruta, metodo
+
+
+def _cifrar_sobre(clave_b64, kid, metodo, ruta, payload, ts=None, nonce_bytes=None):
+    clave = _b64url_decode(clave_b64)
+    if ts is None:
+        ts = int(time.time())
+    if nonce_bytes is None:
+        nonce_bytes = os.urandom(12)
+    n_b64 = _b64url_encode(nonce_bytes)
+    plano = _json_compacto(payload).encode('utf-8')
+    aad = '{}|{}|{}|{}'.format(kid, ts, metodo, ruta).encode('utf-8')
+    ct = AESGCM(clave).encrypt(nonce_bytes, plano, aad)
+    return {
+        'v': 1,
+        'kid': kid,
+        'ts': ts,
+        'n': n_b64,
+        'c': _b64url_encode(ct),
+    }
+
+
+def _firmar_degradado(clave_b64, kid, payload, ts=None, nonce_bytes=None):
+    clave = _b64url_decode(clave_b64)
+    if ts is None:
+        ts = int(time.time())
+    if nonce_bytes is None:
+        nonce_bytes = os.urandom(12)
+    n_b64 = _b64url_encode(nonce_bytes)
+    p_json = _json_compacto(payload)
+    msg = '{}|{}|{}|{}'.format(kid, ts, n_b64, p_json).encode('utf-8')
+    firma = hmac.new(clave, msg, hashlib.sha256).hexdigest()
+    return {
+        'v': 1,
+        'kid': kid,
+        'ts': ts,
+        'n': n_b64,
+        'enc': False,
+        'p': payload,
+        'firma': firma,
+    }
+
+
+def _enviar_hub(url, kid, key, payload):
+    try:
+        if _TIENE_CRYPTO:
+            sobre = _cifrar_sobre(key, kid, 'POST', '/api/ingest', payload)
+        else:
+            sobre = _firmar_degradado(key, kid, payload)
+        data = _json_compacto(sobre).encode('utf-8')
+        endpoint = url.rstrip('/') + '/api/ingest'
+        req = urllib.request.Request(
+            endpoint,
+            data=data,
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            resp.read(1)
+    except Exception:
+        pass
+
+
+def reportar(name_project, error_texto, exc, extra=''):
+    try:
+        url = os.environ.get('ERRORES_URL', '').strip()
+        kid = os.environ.get('ERRORES_KID', '').strip()
+        key = os.environ.get('ERRORES_KEY', '').strip()
+        if not url or not kid or not key:
+            return
+
+        entorno = os.environ.get('ERRORES_ENTORNO', 'prod').strip() or 'prod'
+        tipo = exc.__class__.__name__ if exc is not None else 'Exception'
+        mensaje = str(exc) if exc is not None else ''
+        extra_str = '' if extra is None else str(extra)
+        ruta, metodo = _extraer_ruta_metodo(extra_str)
+        fecha = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        payload = {
+            'proyecto': name_project or '',
+            'entorno': entorno,
+            'tipo': tipo,
+            'mensaje': mensaje,
+            'traza': error_texto or '',
+            'ruta': ruta,
+            'metodo': metodo,
+            'extra': extra_str,
+            'fecha': fecha,
+        }
+
+        hilo = threading.Thread(
+            target=_enviar_hub,
+            args=(url, kid, key, payload),
+            daemon=True,
+        )
+        hilo.start()
+    except Exception:
+        pass
 
 class MYE(Exception):
     pass
@@ -138,9 +290,11 @@ class CatchErrors:
                 tb += '\n'
             i += 1
 
+        extra_raw = extra
         extra = f'Extra: {extra}\n' if extra else ''
         error = f'ERROR INFO\nTipo: {et}\nCommon Path: {com_path}\n{tb}\nError ({error_class}): {e}\n{extra}Fecha: {now}'
         if send_email:
+            reportar(self.name_project, error, e, extra_raw)
             if not self.email_available:
                 return 'No hay configuración de email'
             email = ErrorEmail(error, self.email_settings, self.name_project)
