@@ -179,7 +179,7 @@ def reportar(name_project, error_texto, exc, extra=''):
         fecha = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
         payload = {
-            'proyecto': name_project or '',
+            'proyecto': os.environ.get('ERRORES_PROYECTO') or name_project or '',
             'entorno': entorno,
             'tipo': tipo,
             'mensaje': _recortar(mensaje, 4000),
