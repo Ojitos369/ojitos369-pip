@@ -37,6 +37,10 @@ def _json_compacto(obj):
     return json.dumps(obj, separators=(',', ':'), ensure_ascii=False)
 
 
+def _recortar(texto, maximo):
+    return texto[-maximo:].encode('utf-8', 'replace').decode('utf-8')
+
+
 def _extraer_ruta_metodo(extra):
     if not extra:
         return '', ''
@@ -103,6 +107,8 @@ def _firmar_degradado(clave_b64, kid, payload, ts=None, nonce_bytes=None):
 
 def _enviar_hub(url, kid, key, payload):
     try:
+        if not _TIENE_CRYPTO and not url.lower().startswith('https://'):
+            return
         if _TIENE_CRYPTO:
             sobre = _cifrar_sobre(key, kid, 'POST', '/api/ingest', payload)
         else:
@@ -112,7 +118,10 @@ def _enviar_hub(url, kid, key, payload):
         req = urllib.request.Request(
             endpoint,
             data=data,
-            headers={'Content-Type': 'application/json'},
+            headers={
+                'Content-Type': 'application/json',
+                'User-Agent': 'errores-cliente/1',
+            },
             method='POST',
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
@@ -134,17 +143,17 @@ def reportar(name_project, error_texto, exc, extra=''):
         mensaje = str(exc) if exc is not None else ''
         extra_str = '' if extra is None else str(extra)
         ruta, metodo = _extraer_ruta_metodo(extra_str)
-        fecha = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        fecha = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
         payload = {
             'proyecto': name_project or '',
             'entorno': entorno,
             'tipo': tipo,
-            'mensaje': mensaje,
-            'traza': error_texto or '',
-            'ruta': ruta,
+            'mensaje': _recortar(mensaje, 4000),
+            'traza': _recortar(str(error_texto or ''), 40000),
+            'ruta': _recortar(ruta, 2000),
             'metodo': metodo,
-            'extra': extra_str,
+            'extra': _recortar(extra_str, 4000),
             'fecha': fecha,
         }
 
