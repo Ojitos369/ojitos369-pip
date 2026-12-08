@@ -84,6 +84,11 @@ def _cifrar_sobre(clave_b64, kid, metodo, ruta, payload, ts=None, nonce_bytes=No
     }
 
 
+def _clave_hmac(clave):
+    prk = hmac.new(b'\x00' * 32, clave, hashlib.sha256).digest()
+    return hmac.new(prk, b'errores-hmac-v1\x01', hashlib.sha256).digest()
+
+
 def _firmar_degradado(clave_b64, kid, payload, ts=None, nonce_bytes=None):
     clave = _b64url_decode(clave_b64)
     if ts is None:
@@ -93,7 +98,7 @@ def _firmar_degradado(clave_b64, kid, payload, ts=None, nonce_bytes=None):
     n_b64 = _b64url_encode(nonce_bytes)
     p_json = _json_compacto(payload)
     msg = '{}|{}|{}|{}'.format(kid, ts, n_b64, p_json).encode('utf-8')
-    firma = hmac.new(clave, msg, hashlib.sha256).hexdigest()
+    firma = hmac.new(_clave_hmac(clave), msg, hashlib.sha256).hexdigest()
     return {
         'v': 1,
         'kid': kid,
