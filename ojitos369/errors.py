@@ -110,6 +110,27 @@ def _firmar_degradado(clave_b64, kid, payload, ts=None, nonce_bytes=None):
     }
 
 
+_HILOS = threading.BoundedSemaphore(4)
+
+
+def _abridor_sin_redirecciones():
+    """Solo http(s) directo: una redirección del hub no debe llevar el POST a otro destino."""
+    ab = urllib.request.OpenerDirector()
+    for h in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    ):
+        ab.add_handler(h)
+    return ab
+
+
+_ABRIDOR = _abridor_sin_redirecciones()
+
+
 def _enviar_hub(url, kid, key, payload):
     try:
         if not _TIENE_CRYPTO and not url.lower().startswith('https://'):
@@ -129,10 +150,17 @@ def _enviar_hub(url, kid, key, payload):
             },
             method='POST',
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with _ABRIDOR.open(req, timeout=3) as resp:
             resp.read(1)
     except Exception:
         pass
+
+
+def _enviar_limitado(sem, *args):
+    try:
+        _enviar_hub(*args)
+    finally:
+        sem.release()
 
 
 def reportar(name_project, error_texto, exc, extra=''):
@@ -146,7 +174,7 @@ def reportar(name_project, error_texto, exc, extra=''):
         entorno = os.environ.get('ERRORES_ENTORNO', 'prod').strip() or 'prod'
         tipo = exc.__class__.__name__ if exc is not None else 'Exception'
         mensaje = str(exc) if exc is not None else ''
-        extra_str = '' if extra is None else str(extra)
+        extra_str = '' if extra is None else _recortar(str(extra), 4000)
         ruta, metodo = _extraer_ruta_metodo(extra_str)
         fecha = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -158,16 +186,22 @@ def reportar(name_project, error_texto, exc, extra=''):
             'traza': _recortar(str(error_texto or ''), 40000),
             'ruta': _recortar(ruta, 2000),
             'metodo': metodo,
-            'extra': _recortar(extra_str, 4000),
+            'extra': extra_str,
             'fecha': fecha,
         }
 
-        hilo = threading.Thread(
-            target=_enviar_hub,
-            args=(url, kid, key, payload),
-            daemon=True,
-        )
-        hilo.start()
+        sem = _HILOS
+        if not sem.acquire(blocking=False):
+            return  # ya hay 4 envíos en vuelo: se descarta, nunca se acumulan hilos
+        try:
+            threading.Thread(
+                target=_enviar_limitado,
+                args=(sem, url, kid, key, payload),
+                daemon=True,
+            ).start()
+        except Exception:
+            sem.release()
+            raise
     except Exception:
         pass
 
