@@ -163,8 +163,22 @@ def _enviar_limitado(sem, *args):
         sem.release()
 
 
-def reportar(name_project, error_texto, exc, extra=''):
+def _es_negocio(exc, status=None):
+    """Error de negocio (no un 500): status 4xx, o MYE (de la biblioteca o clase propia con ese nombre).
+
+    Un status 5xx explícito siempre cuenta como inesperado."""
+    if type(status) is int:
+        if 400 <= status <= 499:
+            return True
+        if status >= 500:
+            return False
+    return exc is not None and (isinstance(exc, MYE) or exc.__class__.__name__.lower() == 'mye')
+
+
+def reportar(name_project, error_texto, exc, extra='', status=None):
     try:
+        if _es_negocio(exc, status):
+            return
         url = os.environ.get('ERRORES_URL', '').strip()
         kid = os.environ.get('ERRORES_KID', '').strip()
         key = os.environ.get('ERRORES_KEY', '').strip()
@@ -189,6 +203,8 @@ def reportar(name_project, error_texto, exc, extra=''):
             'extra': extra_str,
             'fecha': fecha,
         }
+        if type(status) is int:
+            payload['status'] = status
 
         sem = _HILOS
         if not sem.acquire(blocking=False):
@@ -242,7 +258,7 @@ class CatchErrors:
         else:
             self.email_available = True
 
-    def show_error(self, e: Exception, send_email: bool = False, root_path: str = None, extra: str = '') -> str:
+    def show_error(self, e: Exception, send_email: bool = False, root_path: str = None, extra: str = '', status: int = None) -> str:
         import os
         import datetime
         if root_path:
@@ -341,9 +357,8 @@ class CatchErrors:
         extra_raw = extra
         extra = f'Extra: {extra}\n' if extra else ''
         error = f'ERROR INFO\nTipo: {et}\nCommon Path: {com_path}\n{tb}\nError ({error_class}): {e}\n{extra}Fecha: {now}'
-        if not isinstance(e, MYE):
-            # Todo error inesperado (500) va al hub aunque el proyecto no mande correo.
-            reportar(self.name_project, error, e, extra_raw)
+        # Solo los 500 van al hub (no MYE ni status 4xx), aunque el proyecto no mande correo.
+        reportar(self.name_project, error, e, extra_raw, status)
         if send_email:
             if not self.email_available:
                 return 'No hay configuración de email'
